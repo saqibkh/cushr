@@ -1,0 +1,84 @@
+name: GPU Simulator
+
+# Optional, non-required check. Hosted runners have no GPU, so this builds the
+# three CUDA unit-test binaries (K=1 Viterbi, k-best merge, edge scoring) and
+# runs them on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). The tests use synthetic
+# in-memory lattices and need no data files. A simulator cannot reproduce
+# hardware-specific behavior or timing, so it complements real-GPU testing and
+# does not replace it.
+#
+# A wrong-architecture run can print a VirtualGPU error and still exit 0, so the
+# job also checks the output for device errors and the simulator's kernel
+# launch counters.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "cushr_gpu/**.cu"
+      - "cushr_gpu/**.cuh"
+      - "cushr_gpu/Makefile"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: GPU unit tests (CUDA 13.0, simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - name: Install zlib headers
+        run: sudo apt-get install -y zlib1g-dev
+
+      # ARCH=compute_90 embeds PTX only, which the simulator runs. The
+      # simulator needs a shared CUDA runtime.
+      - name: Build the tests
+        working-directory: cushr_gpu
+        run: |
+          make -j3 ARCH=compute_90 NVCC="/usr/local/cuda-13.0/bin/nvcc -cudart shared" \
+            cushr_viterbi_tests cushr_kbest_tests cushr_score_tests
+
+      - name: Run the tests on the simulated H100
+        working-directory: cushr_gpu
+        run: |
+          set -u
+          for spec in viterbi:7 kbest:300 score:10; do
+            t=${spec%%:*}; want=${spec##*:}
+            echo "=== cushr_${t}_tests ==="
+            rc=0
+            timeout 1500 vgpu run --gpu nvidia/h100 --counters ./cushr_${t}_tests > $t.out 2> $t.err || rc=$?
+            cat $t.out
+            echo "--- stderr (counter lines omitted) ---"
+            grep -v "^\[vgpu\]\[counters\]" $t.err || true
+            if [ "$rc" -ne 0 ]; then echo "::error::cushr_${t}_tests exited with $rc"; exit 1; fi
+            if grep -nE "FAIL|SKIP|CHECK\(S\) FAILED" $t.out; then
+              echo "::error::a check failed or was skipped"; exit 1
+            fi
+            if grep -nE "VirtualGPU error|CUDA error|no CUDA-capable|no device" $t.out $t.err; then
+              echo "::error::device problem"; exit 1
+            fi
+            grep -qE "^\[vgpu\] virtual GPU platform initialized: 1 x nvidia/h100" $t.err
+            got=$(grep -c '^\[vgpu\]\[counters\]' $t.err || true)
+            echo "$t kernel launches: $got (expected $want)"
+            test "$got" -eq "$want"
+            grep '^\[vgpu\]\[counters\]' $t.err | sed -E 's/^\[vgpu\]\[counters\] (_Z[0-9]+[A-Za-z0-9]+).*/\1/' | sort | uniq -c
+            echo "ok: $t"
+          done
